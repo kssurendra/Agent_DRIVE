@@ -1,0 +1,13 @@
+pip install -r requirements.txt
+
+winget install Gyan.FFmpeg
+
+moto_server -p 8000
+python agent.py once
+python agent.py watch
+# delete and restart
+
+python -c "import boto3; boto3.resource('dynamodb',region_name='ap-south-1',aws_access_key_id='local',aws_secret_access_key='local',endpoint_url='http://localhost:8000').Table('drive_state').delete_item(Key={'k':'page_token'})"
+python agent.py once
+
+python -c "import boto3; t=boto3.resource('dynamodb',region_name='ap-south-1',aws_access_key_id='local',aws_secret_access_key='local',endpoint_url='http://localhost:8000').Table('drive_chunks'); print(t.scan()['Count'])"
