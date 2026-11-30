@@ -33,6 +33,7 @@ ddb = boto3.resource(
     endpoint_url=os.getenv("DDB_ENDPOINT", "http://localhost:8000"),
 )
 
+
 def ensure_tables():
     existing = {t.name for t in ddb.tables.all()}
     if "drive_chunks" not in existing:
@@ -50,12 +51,14 @@ def ensure_tables():
             AttributeDefinitions=[{"AttributeName": "k", "AttributeType": "S"}],
         ).wait_until_exists()
 
+
 ensure_tables()
 chunks_t, state_t = ddb.Table("drive_chunks"), ddb.Table("drive_state")
 
 # ---------- Local persistence (snapshot in project folder) ----------
 DATA_DIR = os.path.join(BASE, "data")
 SNAP = os.path.join(DATA_DIR, "snapshot.json")
+
 
 def _scan_all(table):
     resp = table.scan()
@@ -65,6 +68,7 @@ def _scan_all(table):
         items += resp["Items"]
     return items
 
+
 def save_snapshot():
     os.makedirs(DATA_DIR, exist_ok=True)
     chunks = []
@@ -72,12 +76,16 @@ def save_snapshot():
         it = dict(it)
         it["embedding"] = base64.b64encode(it["embedding"].value).decode()
         chunks.append(it)
+    if not chunks and os.path.exists(SNAP):
+        print("Snapshot not overwritten: 0 chunks in memory")
+        return
     state = _scan_all(state_t)
     tmp = SNAP + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump({"chunks": chunks, "state": state}, f)
     os.replace(tmp, SNAP)
     print(f"Snapshot saved: {SNAP} ({len(chunks)} chunks)")
+
 
 def load_snapshot():
     if not os.path.exists(SNAP):
@@ -93,11 +101,13 @@ def load_snapshot():
             b.put_item(Item=it)
     print(f"Restored {len(snap['chunks'])} chunks from {SNAP}")
 
+
 load_snapshot()
 
 # ---------- Google AI Studio (Gemini) ----------
-gclient = genai.Client(api_key=os.environ["GOOGLE_API_KEY"])
-emb = GoogleGenerativeAIEmbeddings(model=EMBED_MODEL)
+GOOGLE_API_KEY = os.environ["GOOGLE_API_KEY"].strip()
+gclient = genai.Client(api_key=GOOGLE_API_KEY)
+emb = GoogleGenerativeAIEmbeddings(model=EMBED_MODEL, google_api_key=GOOGLE_API_KEY)
 splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=150)
 
 # ---------- Google Drive ----------
@@ -113,6 +123,7 @@ def drive():
         with open(tok, "w") as f:
             f.write(creds.to_json())
     return build("drive", "v3", credentials=creds)
+
 
 def download(svc, file_id) -> bytes:
     buf = io.BytesIO()
@@ -131,8 +142,10 @@ def _mime(meta, default):
         return m
     return mimetypes.guess_type(meta["name"])[0] or default
 
+
 def ext_text(data, meta):
     return data.decode("utf-8", errors="ignore")
+
 
 def ext_image(data, meta):
     part = types.Part.from_bytes(data=data, mime_type=_mime(meta, "image/jpeg"))
@@ -141,6 +154,7 @@ def ext_image(data, meta):
         contents=[part, "Describe this image in detail and transcribe any visible text."],
     )
     return r.text or ""
+
 
 def ext_audio(data, meta):
     mime = _mime(meta, "audio/mpeg")
@@ -167,6 +181,7 @@ def ext_audio(data, meta):
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
+
 def pick_extractor(meta):
     m, n = meta["mimeType"], meta["name"].lower()
     if m.startswith("text/") or n.endswith((".txt", ".md", ".csv", ".json", ".log")):
@@ -187,7 +202,9 @@ class S(TypedDict, total=False):
     vectors: List[List[float]]
     status: str
 
+
 svc = None
+
 
 def n_fetch(s):
     if s.get("removed"):
@@ -196,14 +213,18 @@ def n_fetch(s):
         return {"status": "skip"}
     return {"data": download(svc, s["meta"]["id"])}
 
+
 def n_extract(s):
     return {"text": pick_extractor(s["meta"])(s["data"], s["meta"]).strip(), "data": b""}
+
 
 def n_chunk(s):
     return {"chunks": splitter.split_text(s["text"]) if s["text"] else []}
 
+
 def n_embed(s):
     return {"vectors": emb.embed_documents(s["chunks"]) if s["chunks"] else []}
+
 
 def delete_file(file_id):
     resp = chunks_t.query(
@@ -222,6 +243,7 @@ def delete_file(file_id):
         for it in items:
             b.delete_item(Key={"file_id": it["file_id"], "chunk_id": it["chunk_id"]})
 
+
 def n_store(s):
     m = s["meta"]
     delete_file(m["id"])
@@ -234,13 +256,16 @@ def n_store(s):
             })
     return {"status": f"indexed {len(s['chunks'])} chunks"}
 
+
 def n_delete(s):
     delete_file(s["meta"]["id"])
     return {"status": "deleted"}
 
+
 def route(s):
     st = s.get("status")
     return st if st in ("skip", "delete") else "extract"
+
 
 g = StateGraph(S)
 for name, fn in [("fetch", n_fetch), ("extract", n_extract), ("chunk", n_chunk),
@@ -255,6 +280,7 @@ g.add_edge("store", END)
 g.add_edge("delete", END)
 app = g.compile()
 
+
 def process(meta, removed=False):
     try:
         out = app.invoke({"meta": meta, "removed": removed})
@@ -263,45 +289,42 @@ def process(meta, removed=False):
     except Exception as e:
         print(f"[error] {meta.get('name') or meta['id']}: {e}")
 
-# ---------- Change scanner ----------
-FIELDS = ("nextPageToken,newStartPageToken,"
-          "changes(fileId,removed,file(id,name,mimeType,modifiedTime,trashed,parents))")
+# ---------- Scanner: compare Drive with what is stored ----------
+def indexed_map():
+    kw = dict(ProjectionExpression="file_id, #m", ExpressionAttributeNames={"#m": "modified"})
+    resp = chunks_t.scan(**kw)
+    items = resp["Items"]
+    while "LastEvaluatedKey" in resp:
+        resp = chunks_t.scan(ExclusiveStartKey=resp["LastEvaluatedKey"], **kw)
+        items += resp["Items"]
+    return {i["file_id"]: i.get("modified", "") for i in items}
+
 
 def _scan_once():
     global svc
     svc = svc or drive()
-    t = state_t.get_item(Key={"k": "page_token"}).get("Item")
-    if not t:
-        q = "trashed=false and mimeType!='application/vnd.google-apps.folder'"
-        if FOLDER_ID:
-            q += f" and '{FOLDER_ID}' in parents"
-        page = None
-        while True:
-            r = svc.files().list(q=q, pageToken=page, pageSize=100,
-                                 fields="nextPageToken,files(id,name,mimeType,modifiedTime)").execute()
-            for f in r["files"]:
-                process(f)
-            page = r.get("nextPageToken")
-            if not page:
-                break
-        token = svc.changes().getStartPageToken().execute()["startPageToken"]
-        state_t.put_item(Item={"k": "page_token", "v": token})
-        return
-    page = t["v"]
-    while page:
-        r = svc.changes().list(pageToken=page, fields=FIELDS, includeRemoved=True).execute()
-        for c in r.get("changes", []):
-            f = c.get("file")
-            if c.get("removed") or (f and f.get("trashed")):
-                process({"id": c["fileId"], "name": "", "mimeType": ""}, removed=True)
-            elif f and f["mimeType"] != "application/vnd.google-apps.folder":
-                if FOLDER_ID and FOLDER_ID not in f.get("parents", []):
-                    continue
-                process(f)
-        if "newStartPageToken" in r:
-            state_t.put_item(Item={"k": "page_token", "v": r["newStartPageToken"]})
-            break
+    known = indexed_map()
+    q = "trashed=false and mimeType!='application/vnd.google-apps.folder'"
+    if FOLDER_ID:
+        q += f" and '{FOLDER_ID}' in parents"
+    files, page = [], None
+    while True:
+        r = svc.files().list(q=q, pageToken=page, pageSize=100,
+                             fields="nextPageToken,files(id,name,mimeType,modifiedTime)").execute()
+        files += r["files"]
         page = r.get("nextPageToken")
+        if not page:
+            break
+    seen = set()
+    for f in files:
+        if pick_extractor(f) is None:
+            continue
+        seen.add(f["id"])
+        if known.get(f["id"]) != f.get("modifiedTime", ""):
+            process(f)
+    for fid in set(known) - seen:
+        process({"id": fid, "name": "", "mimeType": ""}, removed=True)
+
 
 def scan_once():
     try:
